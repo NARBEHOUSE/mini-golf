@@ -131,7 +131,8 @@
         if (it.enabled === false) { AU.play('menuBlocked', 0.4); return; }
         index = i;choice?.align(it.scanId); updateFocus(); activate();
       });
-      el.addEventListener('mouseenter', () => {
+      // Opening a menu under a stationary mouse must not move the scanner.
+      el.addEventListener('mousemove', () => {
         if (it.enabled === false || index === i) return;
         index = i;choice?.align(it.scanId); updateFocus(); restartAutoScan();
       });
@@ -795,7 +796,7 @@
       d.className = 'pItem' + (it.alt ? ' alt' : '') + (i === pmIndex ? ' focused' : '');
       d.innerHTML = '<span class="power-label">'+it.label+'</span>' + (it.p ? '<span class="bar" style="width:' + Math.round(20 + it.p * 80) + '%"></span>' : '');
       U.addTap(d, () => { pmChoice?.align(it.label); pmActivate(); });
-      d.addEventListener('mouseenter', () => { if (pmIndex !== i) pmChoice?.align(it.label); });
+      d.addEventListener('mousemove', () => { if (pmIndex !== i) pmChoice?.align(it.label); });
       it.element=d;it.labelElement=d.querySelector('.power-label');el.appendChild(d);
     });
   }

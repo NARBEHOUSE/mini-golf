@@ -23,7 +23,13 @@
 
   const U = MG.util, G = MG.game, AU = MG.audio, A = MG.art;
   const $ = U.$;
-
+  const scanButton = () => window.NarbeSwitchInput.label('scan');
+  const selectButton = () => window.NarbeSwitchInput.label('select');
+  function menuHint() {
+    const {auto,scan,select,reverse}=window.NarbeSwitchInput.hints();
+    return (auto ? 'Auto Scan' : scan + ' = next' + (reverse ? ' · hold ' + scan + ' = back' : '')) +
+      ' · ' + select + ' = choose';
+  }
   const SCAN_BACK_HOLD = 3000;
   const PAUSE_HOLD_MS = 5000;
   const PAUSE_HOLD_SHOW = 2000;
@@ -231,7 +237,8 @@
     $('overlayArt').textContent = built.art || '';
     $('overlayTitle').innerHTML = built.title || '';
     $('overlaySub').innerHTML = built.sub || '';
-    $('overlayHint').innerHTML = built.hint !== undefined ? built.hint : 'Tap Space = next &middot; hold Space = back &middot; Enter = choose';
+    if (built.hint !== undefined) $('overlayHint').innerHTML = built.hint;
+    else $('overlayHint').textContent = menuHint();
     // Every menu opens with nothing highlighted; the first Space picks the first
     // item. opts.index is only for rebuilding the same screen in place.
     index = opts.index !== undefined ? opts.index : -1;
@@ -241,7 +248,12 @@
     syncChoice(!preserve,opts.restoreId ?? null);
     updateFocus();
     if (opts.silent) return;
-    choice.announce(built.speech !== undefined ? built.speech : stripTags(built.title || ''));
+    const message = built.speech !== undefined ? built.speech : stripTags(built.title || '');
+    if (screen === 'editorWarn' || screen === 'loadWarn') {
+      // The player needs this warning even when ordinary menu speech is off.
+      const ticket = U.vm()?.speak(message, { force: true, longForm: true });
+      window.NarbeChoiceScanAdapter?.holdForSpeech(ticket, message);
+    } else choice.announce(message);
   }
 
   function back() {
@@ -264,12 +276,20 @@
   }
 
   const AIM_LINE_LABEL = { trajectory: 'Trajectory', preview: 'Putt Preview', arrow: 'Arrow' };
-  const POWER_LABEL = { hold: 'Hold to Charge', choose: 'Choose from List', auto: 'Automatic' };
+  const POWER_LABEL = { hold: 'Hold to Charge', tap: 'Tap to Charge', choose: 'Choose from List', auto: 'Automatic' };
+  function effectivePowerLabel() {
+    if (G.powerMode() === 'tap' && window.NarbeShot?.incremental()) return 'Adjust in steps';
+    return POWER_LABEL[G.powerMode()];
+  }
+  function easyPauseLabel() {
+    return onOff(G.easyPause());
+  }
   const CAMERA_LABEL = { cinematic: 'Cinematic', overhead: 'Overhead' };
   const POWER_SPEECH = {
-    hold: 'Hold to charge. Hold Enter to build power, let go to putt.',
-    choose: 'Choose from list. Press Enter, then pick how hard to hit. No holding needed.',
-    auto: 'Automatic. You aim, the game picks the power. Press Enter to putt.'
+    get hold() { return 'Hold ' + selectButton() + ' to build power, let go to putt.'; },
+    tap: 'Select to lock your aim and start at zero power. Select again to putt.',
+    choose: 'Choose from list. Select a direction, then pick how hard to hit. No holding needed.',
+    auto: 'Automatic. You aim, the game picks the power. Select to putt.'
   };
 
   function voiceName() {
@@ -304,7 +324,9 @@
           { label: 'Course Creator', icon: '✏', sub: 'Needs a mouse', action: () => setScreen('editorWarn', { push: true }) },
           { label: 'Exit Game', icon: '🚪', action: goToHub }
         );
-        return { title: "NARBE Mini Golf", art: '', sub: 'Aim with Space. Putt with Enter.', items: list, speech: "NARBE Mini Golf" };
+        return { title: "NARBE Mini Golf", art: '', sub: window.NarbeShot?.incremental() ? 'Aim in steps. Select to putt.' :
+          G.tapPlay() || U.isOneSwitch() ? 'Aim sweeps automatically. Select to lock aim.' :
+          'Aim with ' + scanButton() + '. Putt with ' + selectButton() + '.', items: list, speech: "NARBE Mini Golf" };
       }
     },
 
@@ -373,12 +395,18 @@
     howto: {
       build() {
         const one = U.isOneSwitch();
-        const pm = MG.settings.get('power');
-        const aimLine = one ? 'Your aim sweeps around by itself. Press Enter to stop it.' : 'Hold Space to turn your aim. Each new press turns the other way.';
-        const powerLine = pm === 'hold' ? 'Hold Enter to charge the putt. Let go to hit it.'
-          : pm === 'choose' ? 'Press Enter, then pick how hard to hit from the list.'
-            : 'Press Enter to putt. The game picks the power.';
-        const pauseLine = MG.settings.get('easyPause') ? 'Before each putt, scan to your putter to putt, or to Pause.' : 'Hold Enter to pause.';
+        const pm = G.powerMode();
+        const steps = window.NarbeShot?.incremental();
+        const aimLine = steps ? 'Choose Aim left or Aim right. Each selection moves two degrees.' :
+          G.tapPlay() ? 'Your aim sweeps around by itself. Select the direction to use.' :
+          one ? 'Your aim sweeps around by itself. Press ' + selectButton() + ' to stop it.' : 'Hold ' + scanButton() + ' to turn your aim. Each new press turns the other way.';
+        const powerLine = pm === 'tap' ? (steps ? 'Choose Charge. Adjust power in five percent steps, then choose Putt.' :
+            POWER_SPEECH.tap + ' Power rises, waits one second at full, then falls and repeats.')
+          : pm === 'hold' ? 'Hold ' + selectButton() + ' to charge the putt. Let go to hit it.'
+          : pm === 'choose' ? 'After aiming, choose how hard to hit from the list.'
+            : 'Select to putt. The game picks the power.';
+        const pauseLine = G.easyPause() ? 'Before each putt, scan to your putter to putt, or to Pause.' :
+          G.tapPlay() ? (one ? 'Select Pause when it lights up.' : 'Scan to Pause, then select it.') : 'Hold ' + selectButton() + ' to pause.';
         const lines = [aimLine, powerLine, 'Mouse: move over the course to aim without clicking. Touch: place or drag a finger to aim. Hold to charge, then release to putt.', pauseLine, 'Fewest strokes wins. Watch out for water, sand, ice, and the alligator!'];
         return {
           title: 'How to Play',
@@ -402,22 +430,25 @@
               speech: () => 'Auto scan, ' + (U.isOneSwitch() ? 'on. One switch.' : 'off. Two switches.'),
               action: () => {
                 const s = U.sm(); if (!s) return;
-                s.toggleAutoScan();
+                if (s.toggleAutoScan()) return;
                 G.setOneSwitch(U.isOneSwitch());
                 refreshValues();
-                AU.say(U.isOneSwitch() ? 'Auto scan on. One switch. The aim sweeps by itself and Enter plays.' : 'Auto scan off. Two switches. Space aims, Enter putts.');
+                AU.say(G.tapPlay() ? 'Auto scan ' + onOff(U.isOneSwitch()) +
+                  (window.NarbeShot?.incremental() ? '. Choose Aim left or Aim right.' : '. Aim sweeps automatically. Select a direction.') :
+                  U.isOneSwitch() ? 'Auto scan on. One switch. The aim sweeps by itself and ' + selectButton() + ' plays.' : 'Auto scan off. Two switches. ' + scanButton() + ' aims, ' + selectButton() + ' putts.');
                 restartAutoScan();
               }
             },
             { label: 'Scan Speed', value: () => scanLabel(), action: () => { const s = U.sm(); if (s) s.cycleScanSpeed(); refreshValues(); AU.say('Scan speed ' + (U.scanInterval() / 1000) + ' seconds'); restartAutoScan(); } },
             {
-              label: 'Easy Pause', sub: 'Pause without holding', value: () => onOff(MG.settings.get('easyPause')),
-              speech: () => 'Easy pause, ' + onOff(MG.settings.get('easyPause')) + '. Pause without holding.',
+              label: 'Easy Pause', sub: 'Pause without holding', value: easyPauseLabel,
+              speech: () => 'Easy pause, ' + easyPauseLabel() + '. Pause without holding.',
               action: () => {
                 const v = !MG.settings.get('easyPause');
                 MG.settings.set('easyPause', v);
                 refreshValues();
-                AU.say(v ? 'Easy pause on. Before each putt, scan to your putter to putt, or to Pause.' : 'Easy pause off. Hold Enter to pause.');
+                AU.say(v ? 'Easy pause on. Before each putt, scan to your putter to putt, or to Pause.' :
+                  G.tapPlay() ? (U.isOneSwitch() ? 'Easy Pause off. Select Pause when it lights up.' : 'Easy pause off. Scan to Pause, then select it.') : 'Easy pause off. Hold ' + selectButton() + ' to pause.');
               }
             },
             { id: 'graphics-quality', label: 'Graphics quality', value: () => hubGraphics.label().replace('Graphics quality: ', ''), speech: () => hubGraphics.label(), action: () => { hubGraphics.cycle(); refreshValues(); AU.say(hubGraphics.label()); } },
@@ -449,8 +480,14 @@
               setAndSpeak('aimLine', v, 'Aim line ' + AIM_LINE_LABEL[v] + (v === 'preview' ? '. Shows where the ball will stop.' : v === 'trajectory' ? '. Shows the path and the bounces.' : '. A simple arrow.'));
             } },
             { label: 'Line Thickness', value: () => S.get('lineWidth'), action: () => { const v = cycle(Object.keys(G.LINE_WIDTHS), S.get('lineWidth')); setAndSpeak('lineWidth', v, 'Line thickness ' + v); } },
-            { label: 'Power', value: () => POWER_LABEL[S.get('power')], speech: () => 'Power, ' + POWER_LABEL[S.get('power')], action: () => { const v = cycle(['hold', 'choose', 'auto'], S.get('power')); setAndSpeak('power', v, 'Power. ' + POWER_SPEECH[v]); } },
-            { label: 'Charge Speed', value: () => S.get('powerSpeed'), sub: 'For Hold to Charge', action: () => { const v = cycle(Object.keys(G.CHARGE_TIMES), S.get('powerSpeed')); setAndSpeak('powerSpeed', v, 'Charge speed ' + v); } },
+            { label: 'Power', value: effectivePowerLabel, speech: () => 'Power, ' + effectivePowerLabel(), action: () => {
+              const v = cycle(['hold', 'choose', 'auto'], S.get('power'));
+              const message = v === 'hold' && window.NarbeShot?.incremental() ?
+                'Start at zero. Adjust power in five percent steps, then choose Putt.' :
+                POWER_SPEECH[G.tapPlay() && v === 'hold' ? 'tap' : v];
+              setAndSpeak('power', v, 'Power. ' + message);
+            } },
+            { label: 'Charge Speed', value: () => S.get('powerSpeed'), sub: G.tapPlay() ? 'For Tap to Charge' : 'For Hold to Charge', action: () => { const v = cycle(Object.keys(G.CHARGE_TIMES), S.get('powerSpeed')); setAndSpeak('powerSpeed', v, 'Charge speed ' + v); } },
             { label: 'Ball Colour', value: () => cap(S.get('ballColor')), swatch: A.BALL_COLORS[S.get('ballColor')], action: () => { const v = cycle(A.BALL_COLOR_NAMES, S.get('ballColor')); S.set('ballColor', v); setScreen('setAim', { index: 5, silent: true }); AU.say('Ball colour ' + v); } },
             { label: '← Back', action: back }
           ]
@@ -498,7 +535,7 @@
 
     editorWarn: {
       build() {
-        const text = 'The Course Creator needs a mouse and keyboard. You will not be able to scan and select with your switch.';
+        const text = 'The Course Creator needs a mouse and keyboard. Switch scanning will stop. You may need help to return to Mini Golf.';
         return {
           title: 'Mouse Required', center: true, sub: text,
           items: [
@@ -512,7 +549,7 @@
 
     loadWarn: {
       build() {
-        const text = 'Loading your own course opens a file picker that needs a mouse. You will not be able to scan and select with your switch.';
+        const text = 'The course file picker needs a mouse. Switch scanning will stop. You may need help to return to Mini Golf.';
         return {
           title: 'Mouse Required', center: true, sub: text,
           items: [
@@ -633,6 +670,9 @@
   }
 
   function pickCourseFile() {
+    if (screen !== 'loadWarn') return;
+    // Keep the course list usable if the picker is blocked or cancelled.
+    back();
     const input = document.createElement('input');
     input.type = 'file';
     input.accept = '.json,application/json';
@@ -791,7 +831,8 @@
 
   function onHud(h) {
     $('hudHoleNum').textContent = h.hole;
-    $('hudHoleOf').textContent = '/ ' + h.holes;
+    window.NarbeGameTap.holeCount = '/ ' + h.holes;
+    $('hudHoleOf').textContent = window.NarbeGameTap.holeCount + (window.NarbeGameTap.aimHint || '');
     $('hudParNum').textContent = h.par;
     $('hudStrokesNum').textContent = h.strokes;
     $('hudStrokesLabel').textContent = h.challenge ? 'STROKES (PAR ' + h.par + ')' : 'STROKES';
@@ -1000,14 +1041,8 @@
     clearTimeout(pointerChargeTimer);
     pointerChargeTimer = setTimeout(() => {
       if (pointerId === null || ctx() !== 'play' || G.state !== 'aim') return;
-      const saved = MG.settings.get('power');
       // Mouse and touch always charge-and-release, whatever the switch setting.
-      try {
-        if (saved !== 'hold') MG.settings.set('power', 'hold');
-        pointerCharging = G.enterDown() === 'charge';
-      } finally {
-        if (saved !== 'hold') MG.settings.set('power', saved);
-      }
+      pointerCharging = G.enterDown(true) === 'charge';
     }, 350);
   }
 
@@ -1047,7 +1082,49 @@
     G.aimRelease();
   }
 
+  window.NarbeGameTap = {
+    aimPause: window.NarbeAimPause?.create($('pauseBtn'), text => AU.say(text)),
+    active: () => G.tapPlay() && ['play', 'cinema', 'watch'].includes(ctx()),
+    identity: () => [G.state, G.holeIndex, G.current, window.NarbeGameTap.aimPause?.highlighted].join(':')
+  };
+  window.NarbeGameTap.shot = window.NarbeShot?.create({
+    highlight(item, state = {}) {
+      const pause = item?.id === 'pause';
+      if (ctx() !== 'menu') $('pauseBtn').classList.toggle('scanFocus', pause);
+      const text = state.parked ? 'Parked' : !item || pause ? '' : item.label + (state.braked ? ' · Scan paused' : '');
+      const tap = window.NarbeGameTap;
+      tap.aimHint = G.state === 'aim' && text ? ' · ' + text : '';
+      if (tap.holeCount) $('hudHoleOf').textContent = tap.holeCount + tap.aimHint;
+      $('powerLabel').textContent = G.state === 'charge' && text ? text : 'POWER';
+    },
+    active: () => window.NarbeGameTap.active() && ctx() !== 'cinema' && pointerId === null,
+    label: () => ctx() === 'watch' ? null : G.state === 'charge' || G.powerMode() === 'auto' ? 'Putt' :
+      G.powerMode() === 'choose' ? 'Choose power' : 'Charge',
+    directions: () => ctx() === 'watch' ? null : G.state === 'charge' ? ['Less power', 'More power'] : ['Aim left', 'Aim right'],
+    adjust: delta => G.adjustShot(delta),
+    speak: text => AU.say(text), pause: openPause
+  });
+  window.addEventListener('narbe-tap-action', ({detail}) => {
+    if (!window.NarbeGameTap.active()) return;
+    // A physical pointer drag owns its shot until release or cancellation.
+    if (pointerId !== null) return;
+    pendingPointer = null;
+    AU.ambience(true);
+    if (ctx() === 'cinema') G.skip();
+    else if (detail.code === 'Enter' && window.NarbeGameTap.aimPause?.highlighted) openPause();
+    else if (ctx() === 'play' && detail.code === 'Enter') {
+      if (G.enterDown() === 'charge') AU.say(window.NarbeShot?.incremental() ?
+        'Choose More power, Less power or Putt.' : 'Select again to putt.');
+    }
+  });
+
   function onKeyDown(e) {
+    if (overlayOn && (screen === 'editorWarn' || screen === 'loadWarn') &&
+        ['Escape', 'Backspace', 'BrowserBack'].includes(e.code)) {
+      e.preventDefault(); e.stopPropagation();
+      if (!e.repeat) back();
+      return;
+    }
     if (e.code === 'Escape') { if (!overlayOn) openPause(); return; }
     if (!isSwitchKey(e.code)) return;
     e.preventDefault();
@@ -1201,7 +1278,12 @@
     // Losing focus mid-charge means Enter's release goes to another window, so
     // the meter would charge on with nothing to stop it: drop the charge instead.
     window.addEventListener('blur', () => { finishPointer(true); clearKeysKeepIgnores(); G.cancelCharge(); hideHoldRing(); });
-    document.addEventListener('visibilitychange', () => { if (document.hidden) finishPointer(true); });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        finishPointer(true);
+        if (G.tapPlay()) G.cancelCharge();
+      }
+    });
 
     const surface = $('canvasWrap');
     surface.addEventListener('pointermove', onPointerMove, { passive: false });

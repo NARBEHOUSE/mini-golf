@@ -72,6 +72,18 @@
   })();
   MG.settings = settings;
 
+  // Tap play can sweep or move in steps. These are
+  // effective input settings only, never part of the saved course or profile.
+  function tapPlay() {
+    const policy = globalThis.NarbeSwitchInput?.desktop && U.sm()?.getSettings();
+    return !!policy && (policy.selectionActivation === 'press' || policy.longPressShortcuts === false);
+  }
+  function easyPause() { return settings.get('easyPause'); }
+  function powerMode() {
+    const saved = settings.get('power');
+    return saved === 'hold' && tapPlay() ? 'tap' : saved;
+  }
+
   /* ── Progress ─────────────────────────────────────────────────────────── */
 
   const progress = {
@@ -107,7 +119,7 @@
 
   // Aim / power
   let aimAngle = 0, aimDir = 1, aimHeld = false, pointerControlled = false;
-  let charging = false, power = 0, chargeBeep = 0;
+  let charging = false, tapCharging = false, power = 0, chargeBeep = 0;
   let previewPower = null;           // Choose-from-list highlight
   let autoPower = 0.3, autoDirty = true, autoAt = 0;
   let predictCache = { key: '', result: null };
@@ -365,14 +377,14 @@
     p.prevX = p.ball.x; p.prevY = p.ball.y;
     if (!first || roundMode === 'multi') aimAngle = smartAim(p.ball);
     turnViewYaw = smartAim(p.ball);
-    aimHeld = false; pointerControlled = false; charging = false; power = 0; previewPower = null;
+    aimHeld = false; pointerControlled = false; charging = tapCharging = false; power = 0; previewPower = null;
     autoDirty = true; predictCache.key = '';
     gatorTimer = 0; gatorJob = null;
     // Easy Pause, for a player who can't hold a switch: every turn starts with a
     // scan between the putter (pick it to putt) and the Pause button, so the
     // pause menu is always one press away (ACCESSIBILITY.md §12). Otherwise
     // aiming starts at once, and holding Enter pauses.
-    setState(settings.get('easyPause') ? 'ready' : 'aim');
+    setState(easyPause() ? 'ready' : 'aim');
     MG.cam.aim(aimCamArgs());
     MG.fx.showMarker(ballWorld(p), A.BALL_COLORS[p.color] || p.color, ch.ballR * S);
     showPutterAddress();
@@ -426,13 +438,17 @@
   function aimPress() {
     if (state !== 'aim' || charging) return;
     pointerControlled = false;       // a switch press returns control to the normal sweep
-    if (oneSwitch) return;            // one switch: Space is inert while aiming, as before
+    if (oneSwitch || tapPlay()) return;
     aimDir = -aimDir;                 // each new press reverses, as the original did
     aimHeld = true;
   }
   function aimRelease() { aimHeld = false; }
 
-  function setOneSwitch(v) { oneSwitch = !!v; pointerControlled = false; }
+  function setOneSwitch(v) {
+    oneSwitch = !!v; pointerControlled = false;
+    globalThis.NarbeGameTap?.aimPause?.reset();
+    if (tapCharging && !tapPlay()) cancelCharge();
+  }
 
   /** Mouse / touch: point at a spot on the course. */
   function pointerAim(x, y, duringPointerCharge) {
@@ -454,15 +470,39 @@
   ];
 
   function chargeTime() { return CHARGE_TIMES[settings.get('powerSpeed')] || 5; }
+  const powerCycle = globalThis.NarbeShot?.cycle();
+  function adjustShot(delta) {
+    if (state === 'charge' && tapCharging) {
+      power = Math.min(20, Math.max(0, Math.round(power * 20) + delta)) / 20;
+      on.power(power, power === 1);
+      return Math.round(power * 100) + ' percent';
+    }
+    if (state !== 'aim') return;
+    pointerControlled = false;
+    aimAngle += delta * 2 * Math.PI / 180;
+    autoDirty = true;
+    // Give the bearing relative to the original line to the hole.
+    const turn = aimAngle - turnViewYaw;
+    const degrees = Math.round(Math.atan2(Math.sin(turn), Math.cos(turn)) * 180 / Math.PI);
+    return degrees ? Math.abs(degrees) + (Math.abs(degrees) === 1 ? ' degree ' : ' degrees ') +
+      (degrees < 0 ? 'left' : 'right') : 'Straight ahead';
+  }
 
   /**
    * Enter went down while it's our turn. What happens depends on the Power
    * setting: returns 'charge' | 'menu' | 'putt' | null.
    */
-  function enterDown() {
+  function enterDown(pointer = false) {
+    globalThis.NarbeGameTap?.aimPause?.reset();
+    // A second accepted Select commits the current meter. Neither a held
+    // switch nor its release can spend a stroke in tap mode.
+    if (state === 'charge' && charging && tapCharging && !pointer && tapPlay()) {
+      putt(power);
+      return 'putt';
+    }
     if (state !== 'aim') return null;
     aimHeld = false;
-    const mode = settings.get('power');
+    const mode = pointer ? 'hold' : powerMode();
     if (mode === 'choose') {
       setState('powerMenu');
       previewPower = POWER_STEPS[2].p;
@@ -470,18 +510,24 @@
       return 'menu';
     }
     if (mode === 'auto') { putt(autoPowerNow()); return 'putt'; }
-    charging = true; power = 0; chargeBeep = 0;
+    charging = true; tapCharging = mode === 'tap'; power = 0; chargeBeep = 0;
+    powerCycle?.reset();
     setState('charge');
     on.power(0, false);
     return 'charge';
   }
 
   function enterUp() {
-    if (state === 'charge' && charging) putt(power);
+    if (state === 'charge' && charging && !tapCharging) putt(power);
   }
 
   function cancelCharge() {
-    if (state === 'charge') { charging = false; power = 0; setState('aim'); on.power(null); }
+    if (state !== 'charge') return;
+    if (tapCharging) pointerControlled = false;
+    charging = tapCharging = false;
+    power = 0;
+    setState('aim');
+    on.power(null);
   }
 
   /** The Choose-from-list menu moved its highlight (p = power, or null for a non-power item). */
@@ -522,7 +568,7 @@
     const p = cur();
     if (!p) return;
     const style = settings.get('aimLine');
-    const mode = settings.get('power');
+    const mode = powerMode();
     const b = p.ball;
     const width = lineWidth();
     const color = A.BALL_COLORS[p.color] === '#fbfbf7' ? '#ffffff' : '#ffffff';
@@ -614,7 +660,7 @@
 
   function putt(p) {
     const pl = cur();
-    charging = false;
+    charging = tapCharging = false;
     on.power(null);
     MG.fx.hideAim(); MG.fx.setCupGlow(false); lastGlow = false;
     MG.fx.hideMarker();
@@ -1241,7 +1287,7 @@
     const plan = gator.plan, GT = plan.T;
     gator.phase = 'strike'; gator.t = 0;
     setState('gator');
-    charging = false; on.power(null); on.powerMenu(false); on.shotChoice(false);
+    charging = tapCharging = false; on.power(null); on.powerMenu(false); on.shotChoice(false);
     setPutterFocus(false);
     MG.fx.hideAim(); MG.fx.hideMarker(); MG.fx.setCupGlow(false); lastGlow = false;
     putter.visible = false;
@@ -1311,7 +1357,9 @@
   /* ── Pause ────────────────────────────────────────────────────────────── */
 
   function pause() {
-    if (charging) { charging = false; power = 0; on.power(null); if (state === 'charge') setState('aim'); }
+    globalThis.NarbeGameTap?.aimPause?.reset();
+    if (charging) cancelCharge();
+    if (tapPlay()) pointerControlled = false;
     if (state === 'powerMenu') { on.powerMenu(false); setState('aim'); }
     aimHeld = false;
     paused = true;
@@ -1319,7 +1367,7 @@
   function resume() {
     paused = false;
     if (state === 'ready') {
-      if (settings.get('easyPause')) on.shotChoice(true, { resumed: true });   // back to the putter / Pause scan
+      if (easyPause()) on.shotChoice(true, { resumed: true });   // back to the putter / Pause scan
       else choosePutt();     // Easy Pause was switched off in the pause menu: straight to aiming
     }
   }
@@ -1337,7 +1385,7 @@
 
   function quitToMenu() {
     newScript();
-    shot = null; replay = null; paused = false; charging = false;
+    shot = null; replay = null; paused = false; charging = tapCharging = false;
     timeScale = timeScaleTarget = 1;
     on.big(null); on.scorecard(null); on.cinema(false); on.power(null); on.powerMenu(false); on.banner(null);
     MG.fx.hideAim(); MG.fx.hideMarker(); MG.fx.setCupGlow(false);
@@ -1366,16 +1414,29 @@
 
     if (state === 'ready' || state === 'aim' || state === 'charge' || state === 'powerMenu') {
       if (state === 'aim') {
-        const rotating = aimHeld || (oneSwitch && !pointerControlled);
+        const tap = tapPlay();
+        const pause = globalThis.NarbeGameTap?.aimPause;
+        const rotating = !(tap && globalThis.NarbeGameTap?.shot?.frozen()) && !pause?.tick(rawDt) &&
+          (aimHeld || ((oneSwitch || tap) && !pointerControlled && (!tap || globalThis.NarbeSwitchInput.isNeutral())));
         if (rotating) { aimAngle += aimDir * aimSpeed() * rawDt; autoDirty = true; }
+        // There is no edge on a 360-degree sweep. Leave an occasional Pause
+        // stop when the dedicated putter/Pause scan was switched off.
+        if (pause && rotating && tap && oneSwitch && !easyPause()) pause.after(rawDt, 12);
         if (settings.get('power') === 'auto' && autoDirty && performance.now() - autoAt > (rotating ? 250 : 0)) {
           autoAt = performance.now(); autoPower = computeAutoPower(); autoDirty = false;
         }
       }
       if (state === 'charge') {
-        power = Math.min(1, power + rawDt / chargeTime());
+        // Release activation locks the power at the second press. On Press
+        // starts rising straight away, including while that switch is down.
+        if (!tapCharging) power = Math.min(1, power + rawDt / chargeTime());
+        else if (!globalThis.NarbeGameTap?.shot?.frozen() &&
+            (U.sm().getSettings().selectionActivation === 'press' || globalThis.NarbeSwitchInput.isNeutral())) {
+          power = powerCycle.advance(power, 1, rawDt / chargeTime(), rawDt);
+        }
         const step = Math.floor(power * 5 + 1e-6);
-        if (step > chargeBeep && step >= 1) { chargeBeep = step; AU.play('charge' + Math.min(5, step), 0.35); }
+        if (step !== chargeBeep && step >= 1) AU.play('charge' + Math.min(5, step), 0.35);
+        chargeBeep = step;
         on.power(power, power >= 1);
       }
       updateAimLine();
@@ -1442,8 +1503,8 @@
 
   MG.game = {
     init, attract, startRound, update, skip, pause, resume, restartHole, quitToMenu,
-    aimPress, aimRelease, setOneSwitch, pointerAim,
-    enterDown, enterUp, cancelCharge, previewChoice, choosePower, chooseReaim: chooseRe_aim,
+    aimPress, aimRelease, setOneSwitch, pointerAim, tapPlay, easyPause, powerMode,
+    enterDown, enterUp, cancelCharge, adjustShot, previewChoice, choosePower, chooseReaim: chooseRe_aim,
     POWER_STEPS, AIM_SPEEDS, LINE_WIDTHS, CHARGE_TIMES,
     on,
     get state() { return state; },
